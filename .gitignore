@@ -1,0 +1,6 @@
+# Ignore secrets and venv
+venv/
+__pycache__/
+*.pyc
+.env
+uploads/*

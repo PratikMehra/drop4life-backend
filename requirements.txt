@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+python-multipart
+supabase
+pydantic
+PyJWT
+bcrypt
+httpx
+Pillow
+pytesseract
+opencv-python-headless
+scikit-learn
+pandas
+reportlab
