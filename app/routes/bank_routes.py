@@ -54,3 +54,48 @@ def update_inventory(payload: InventoryUpdate):
         .execute()
     )
     return {"message": "Inventory updated", "item": res.data[0]}
+from pydantic import BaseModel
+
+class ReserveBagRequest(BaseModel):
+    bank_id: str
+    blood_group: str
+    component: str = "PRBC"
+    units: int = 1
+    request_id: Optional[str] = None
+
+@router.get("/units/{bank_id}")
+def get_fefo_units(bank_id: str):
+    """Returns serialized bag-level inventory sorted by FEFO (earliest expiry first)."""
+    res = (
+        supabase.table("blood_units")
+        .select("*")
+        .eq("bank_id", bank_id)
+        .eq("tti_status", "NON_REACTIVE")
+        .in_("unit_status", ["AVAILABLE", "SOFT_RESERVED"])
+        .order("expires_at", desc=False)
+        .execute()
+    )
+    return {"units": res.data or []}
+
+@router.post("/reserve")
+def reserve_bags_fefo(req: ReserveBagRequest):
+    """Atomic 15-minute soft hold using PostgreSQL FOR UPDATE SKIP LOCKED."""
+    res = supabase.rpc(
+        "reserve_blood_units_fefo",
+        {
+            "p_bank_id": req.bank_id,
+            "p_blood_group": req.blood_group,
+            "p_component": req.component,
+            "p_units": req.units,
+            "p_request_id": req.request_id,
+            "p_hold_minutes": 15,
+        },
+    ).execute()
+    reserved = res.data or []
+    if not reserved:
+        raise HTTPException(status_code=409, detail="No eligible FEFO bags available right now.")
+    return {
+        "status": "reserved",
+        "hold_minutes": 15,
+        "reserved_bags": reserved,
+    }

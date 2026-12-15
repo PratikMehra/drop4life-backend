@@ -6,6 +6,7 @@ from app.routes.bank_routes import router as bank_router
 from app.routes.ai_routes import router as ai_router
 from app.routes.sos_routes import router as sos_router
 from app.routes.ml_routes import router as ml_router
+from app.routes.clinical_routes import router as clinical_router
 
 app = FastAPI(title="Drop4Life API", version="1.0.0")
 
@@ -27,6 +28,7 @@ app.include_router(bank_router)
 app.include_router(ai_router)
 app.include_router(sos_router)
 app.include_router(ml_router)
+app.include_router(clinical_router)
 
 @app.get("/")
 def root():
