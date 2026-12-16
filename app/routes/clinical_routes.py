@@ -1,9 +1,10 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone
 import random
 from app.database import supabase
+from app.routes.auth_routes import require_roles
 
 router = APIRouter(prefix="/api/clinical", tags=["Clinical, PIN & DPDP"])
 
@@ -27,7 +28,6 @@ class DonationStageRequest(BaseModel):
 
 
 class ConsentLogRequest(BaseModel):
-    user_id: Optional[str] = None
     purpose_code: str  # SOS_DISPATCH | LOCATION_TRACKING | WHATSAPP_ALERTS
     action: str = "GRANTED"  # GRANTED | WITHDRAWN
     notice_version: str = "v1.0-dpdp-2025"
@@ -35,10 +35,20 @@ class ConsentLogRequest(BaseModel):
 
 # --- 1. Generate or Fetch 4-Digit Arrival Handshake PIN ---
 @router.post("/arrival-pin/{request_id}")
-def generate_arrival_pin(request_id: str):
-    res = supabase.table("emergency_requests").select("id, arrival_pin").eq("id", request_id).execute()
+def generate_arrival_pin(
+    request_id: str,
+    user: dict = Depends(require_roles("patient", "police", "blood_bank_admin")),
+):
+    res = (
+        supabase.table("emergency_requests")
+        .select("id, patient_id, arrival_pin")
+        .eq("id", request_id)
+        .execute()
+    )
     if not res.data:
         raise HTTPException(status_code=404, detail="SOS request not found")
+    if user["role"] == "patient" and res.data[0].get("patient_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="You cannot access this SOS request")
 
     existing_pin = res.data[0].get("arrival_pin")
     if existing_pin:
@@ -51,7 +61,10 @@ def generate_arrival_pin(request_id: str):
 
 # --- 2. Verify Arrival PIN at Blood Bank Desk & Log Blood Journey ---
 @router.post("/verify-arrival-pin")
-def verify_arrival_pin(req: PinVerifyRequest):
+def verify_arrival_pin(
+    req: PinVerifyRequest,
+    _: dict = Depends(require_roles("blood_bank_admin")),
+):
     res = supabase.table("emergency_requests").select("id, arrival_pin").eq("id", req.request_id).execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="SOS request not found")
@@ -90,7 +103,11 @@ def verify_arrival_pin(req: PinVerifyRequest):
 
 # --- 3. Non-Blocking Hospital Desk Verification (Admin 1-Click Approval) ---
 @router.patch("/desk-verify/{request_id}")
-def hospital_desk_verify(request_id: str, req: DeskVerifyRequest):
+def hospital_desk_verify(
+    request_id: str,
+    req: DeskVerifyRequest,
+    _: dict = Depends(require_roles("blood_bank_admin")),
+):
     is_verified = req.verification_tier == "HOSPITAL_VERIFIED"
     res = (
         supabase.table("emergency_requests")
@@ -108,7 +125,12 @@ def hospital_desk_verify(request_id: str, req: DeskVerifyRequest):
 
 # --- 4. Blood Journey Timeline & Mini-Vitals (Donor Retention) ---
 @router.get("/blood-journey/{donor_id}")
-def get_blood_journey(donor_id: str):
+def get_blood_journey(
+    donor_id: str,
+    user: dict = Depends(require_roles("patient", "student_volunteer", "police", "blood_bank_admin")),
+):
+    if user["role"] != "blood_bank_admin" and donor_id != user["id"]:
+        raise HTTPException(status_code=403, detail="You cannot access this donation history")
     res = (
         supabase.table("donations")
         .select("*, blood_banks(bank_name)")
@@ -120,7 +142,11 @@ def get_blood_journey(donor_id: str):
 
 
 @router.patch("/donations/{donation_id}/stage")
-def update_donation_stage(donation_id: str, req: DonationStageRequest):
+def update_donation_stage(
+    donation_id: str,
+    req: DonationStageRequest,
+    _: dict = Depends(require_roles("blood_bank_admin")),
+):
     allowed = {"COLLECTED", "SCREENED", "SEPARATED", "ISSUED_TO_HOSPITAL"}
     if req.journey_stage not in allowed:
         raise HTTPException(status_code=400, detail=f"Stage must be one of {sorted(allowed)}")
@@ -137,9 +163,12 @@ def update_donation_stage(donation_id: str, req: DonationStageRequest):
 
 # --- 5. DPDP Rules 2025 Bilingual Consent Audit Ledger ---
 @router.post("/consent")
-def log_consent(req: ConsentLogRequest):
+def log_consent(
+    req: ConsentLogRequest,
+    user: dict = Depends(require_roles("patient", "student_volunteer", "police", "blood_bank_admin")),
+):
     res = supabase.table("consent_audit_logs").insert({
-        "user_id": req.user_id,
+        "user_id": user["id"],
         "notice_version": req.notice_version,
         "purpose_code": req.purpose_code,
         "action": req.action,

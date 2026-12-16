@@ -1,11 +1,12 @@
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
-from typing import Optional
+from typing import Literal, Optional
 from datetime import datetime, timedelta, timezone
-import os, bcrypt, jwt, json, urllib.request
+import bcrypt, jwt, json, urllib.request
+from app.config import settings
 from app.database import supabase
 
-JWT_SECRET = os.getenv("JWT_SECRET", "drop4life_bhopal_2026_secret")
+JWT_SECRET = settings.JWT_SECRET
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -14,7 +15,7 @@ class SignupRequest(BaseModel):
     email: str
     phone: str
     password: str
-    role: str = "patient"
+    role: Literal["patient"] = "patient"
     blood_group: str = "O+"
     gender: str = "M"
     college_or_station: Optional[str] = ""
@@ -27,7 +28,7 @@ class PhoneSignupRequest(BaseModel):
     full_name: str
     phone: str
     password: str
-    role: str = "patient"
+    role: Literal["patient"] = "patient"
     blood_group: str = "O+"
     gender: str = "M"
     college_or_station: Optional[str] = ""
@@ -42,7 +43,6 @@ class GoogleAuthRequest(BaseModel):
 class ProfileUpdateRequest(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None
-    role: Optional[str] = None
     blood_group: Optional[str] = None
     gender: Optional[str] = None
     weight_kg: Optional[float] = None
@@ -83,6 +83,17 @@ def get_user_from_header(authorization: Optional[str]) -> dict:
     if not res.data:
         raise HTTPException(status_code=404, detail="User not found")
     return res.data[0]
+
+def get_authenticated_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    return get_user_from_header(authorization)
+
+def require_roles(*allowed_roles: str):
+    def role_dependency(user: dict = Depends(get_authenticated_user)) -> dict:
+        if user.get("role") not in allowed_roles:
+            raise HTTPException(status_code=403, detail="Insufficient permissions")
+        return user
+
+    return role_dependency
 
 @router.post("/signup")
 def signup(req: SignupRequest):
@@ -163,12 +174,22 @@ def phone_login(req: PhoneLoginRequest):
 
 @router.post("/google")
 def google_auth(req: GoogleAuthRequest):
+    if not settings.GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=503, detail="Google authentication is not configured")
+
     try:
         url = f"https://oauth2.googleapis.com/tokeninfo?id_token={req.credential}"
         with urllib.request.urlopen(url, timeout=8) as resp:
             info = json.loads(resp.read().decode())
-    except Exception as e:
-        raise HTTPException(status_code=401, detail=f"Google token verify fail: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=401, detail="Google token verification failed")
+
+    if info.get("aud") != settings.GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=401, detail="Google token audience is invalid")
+    if info.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
+        raise HTTPException(status_code=401, detail="Google token issuer is invalid")
+    if str(info.get("email_verified")).lower() != "true":
+        raise HTTPException(status_code=401, detail="Google account email is not verified")
 
     google_id = info.get("sub")
     email = (info.get("email") or "").lower()
@@ -224,13 +245,11 @@ def google_auth(req: GoogleAuthRequest):
         raise HTTPException(status_code=500, detail=f"DB Error: {str(e)}")
 
 @router.get("/me")
-def get_me(authorization: Optional[str] = Header(default=None)):
-    user = get_user_from_header(authorization)
+def get_me(user: dict = Depends(get_authenticated_user)):
     return {"user": sanitize_user(user)}
 
 @router.patch("/profile")
-def update_profile(req: ProfileUpdateRequest, authorization: Optional[str] = Header(default=None)):
-    user = get_user_from_header(authorization)
+def update_profile(req: ProfileUpdateRequest, user: dict = Depends(get_authenticated_user)):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if "phone" in updates and updates["phone"]:
         updates["phone"] = normalize_phone(updates["phone"])
@@ -238,11 +257,6 @@ def update_profile(req: ProfileUpdateRequest, authorization: Optional[str] = Hea
         if updates:
             res = supabase.table("users").update(updates).eq("id", user["id"]).execute()
             user = res.data[0]
-            if "role" in updates:
-                try:
-                    supabase.table("user_roles").upsert({"user_id": user["id"], "role": updates["role"]}).execute()
-                except Exception:
-                    pass
         return {"user": sanitize_user(user)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Profile update error: {str(e)}")
